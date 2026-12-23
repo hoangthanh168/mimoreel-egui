@@ -233,6 +233,17 @@ impl Default for RendererOptions {
     }
 }
 
+/// [`Renderer::update_buffers`] could not upload a frame: the device is lost or out of memory.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("Failed to create a staging buffer of {size} bytes for {contents} data")]
+pub struct UpdateBuffersError {
+    /// What was being uploaded: `"index"` or `"vertex"`.
+    pub contents: &'static str,
+
+    /// The size of the upload in bytes.
+    pub size: u64,
+}
+
 /// Renderer for a egui based GUI.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
@@ -961,6 +972,10 @@ impl Renderer {
     /// Should be called before [`Self::render`].
     ///
     /// Returns all user-defined command buffers gathered from [`CallbackTrait::prepare`] & [`CallbackTrait::finish_prepare`] callbacks.
+    ///
+    /// # Errors
+    /// The data could not be uploaded: the device is lost or out of memory. The frame must be
+    /// skipped, i.e. [`Self::render`] must not be called. The next call starts over.
     pub fn update_buffers(
         &mut self,
         device: &wgpu::Device,
@@ -968,7 +983,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
-    ) -> Vec<wgpu::CommandBuffer> {
+    ) -> Result<Vec<wgpu::CommandBuffer>, UpdateBuffersError> {
         profiling::function_scope!();
 
         let screen_size_in_points = screen_descriptor.screen_size_in_points();
@@ -1030,11 +1045,13 @@ impl Renderer {
             );
 
             let Some(mut index_buffer_staging) = index_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for index data. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.index_buffer.buffer.size(),
-                    self.index_buffer.capacity
-                );
+                // The buffer itself may be what is broken (its creation ran out of memory), so
+                // the next call makes a new one instead of failing on this one forever.
+                self.index_buffer.capacity = 0;
+                return Err(UpdateBuffersError {
+                    contents: "index",
+                    size: required_index_buffer_size,
+                });
             };
 
             let mut index_offset = 0;
@@ -1076,11 +1093,13 @@ impl Renderer {
             );
 
             let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for vertex data. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.vertex_buffer.buffer.size(),
-                    self.vertex_buffer.capacity
-                );
+                // The buffer itself may be what is broken (its creation ran out of memory), so
+                // the next call makes a new one instead of failing on this one forever.
+                self.vertex_buffer.capacity = 0;
+                return Err(UpdateBuffersError {
+                    contents: "vertex",
+                    size: required_vertex_buffer_size,
+                });
             };
 
             let mut vertex_offset = 0;
@@ -1125,7 +1144,7 @@ impl Renderer {
             }
         }
 
-        user_cmd_bufs
+        Ok(user_cmd_bufs)
     }
 }
 

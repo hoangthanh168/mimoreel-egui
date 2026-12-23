@@ -213,13 +213,19 @@ impl WebPainter for WebPainterWgpu {
                 }
             }
 
-            renderer.update_buffers(
+            match renderer.update_buffers(
                 &render_state.device,
                 &render_state.queue,
                 &mut encoder,
                 clipped_primitives,
                 &screen_descriptor,
-            )
+            ) {
+                Ok(user_cmd_bufs) => user_cmd_bufs,
+                Err(err) => {
+                    log::error!("Dropped a frame: {err}");
+                    return Ok(());
+                }
+            }
         };
 
         // Resize surface if needed

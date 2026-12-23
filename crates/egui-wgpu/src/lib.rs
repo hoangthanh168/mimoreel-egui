@@ -37,6 +37,9 @@ pub mod capture;
 #[cfg(feature = "winit")]
 pub mod winit;
 
+#[cfg(feature = "winit")]
+mod device_loss;
+
 use std::sync::Arc;
 
 use epaint::mutex::RwLock;
@@ -73,6 +76,12 @@ pub enum WgpuError {
     #[cfg(feature = "winit")]
     #[error("The egui renderer couldn't be created: {0}")]
     CreateRenderer(wgpu::Error),
+
+    /// The device was lost while it was set up, or it was lost and is not ours to replace
+    /// ([`WgpuSetup::Existing`]).
+    #[cfg(feature = "winit")]
+    #[error("The graphics device was lost")]
+    DeviceLost,
 }
 
 /// Runtime-mutable subset of [`WgpuConfiguration`].

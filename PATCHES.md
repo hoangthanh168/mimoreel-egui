@@ -219,3 +219,22 @@ The canonical immutable winit pin and lock are now aligned. Managed `canonical-l
 `audit34` passed lock generation and locked/offline metadata validation; the only dependency
 identity change was the qualified local winit source becoming its exact canonical Git revision.
 Consumer egui-family pins and their canonical locks remain a separate landing step.
+
+### Local: a lost graphics device is replaced instead of closing the app — 2026-12-23
+
+wgpu tells a lost device (a driver restart, or memory running out at a bad moment) only to the
+device-lost callback, which nothing set. The next `Renderer::update_buffers` then panicked with
+"Failed to create staging buffer", in painting, where an app has no way to catch it.
+
+- `egui-wgpu`: `Renderer::update_buffers` returns `Result<_, UpdateBuffersError>`; a buffer that
+  could not be written is made anew by the next call. `winit::Painter` watches for a lost device
+  (`is_device_lost`, `mark_device_lost`), drops it (`drop_lost_device`) and makes another in
+  `set_window`, giving it egui's textures from copies on the CPU. A copy shares the
+  image the app handed over, but keeps its memory until the texture is freed. A surface the
+  adapter no longer supports is recreated instead of panicking.
+- `eframe` (native): replaces the device before the next pass, waits longer between tries that
+  fail, and returns `Error::Wgpu(WgpuError::DeviceLost)` after 12 losses in a row, so the app
+  closes in order (`App::on_exit`). While there is no device only `App::logic` runs.
+  `Frame::wgpu_render_state` is `None` then, and holds the new device afterwards: an app with GPU
+  resources of its own compares `device` and makes them anew. A panic while painting costs the
+  frame and the device, not the app.
