@@ -236,5 +236,6 @@ device-lost callback, which nothing set. The next `Renderer::update_buffers` the
   fail, and returns `Error::Wgpu(WgpuError::DeviceLost)` after 12 losses in a row, so the app
   closes in order (`App::on_exit`). While there is no device only `App::logic` runs.
   `Frame::wgpu_render_state` is `None` then, and holds the new device afterwards: an app with GPU
-  resources of its own compares `device` and makes them anew. A panic while painting costs the
+  resources of its own compares `renderer` (`Arc::ptr_eq`; a `wgpu::Device` can equal one of
+  another instance) and makes them anew. A panic while painting costs the
   frame and the device, not the app.

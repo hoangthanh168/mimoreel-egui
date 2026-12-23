@@ -712,13 +712,11 @@ impl WgpuWinitRunning<'_> {
             // The app sees a new device in this very pass, and no device while there is none.
             let render_state = painter.render_state();
             let has_device = render_state.is_some();
-            if integration
-                .frame
-                .wgpu_render_state
-                .as_ref()
-                .map(|state| &state.device)
-                != render_state.as_ref().map(|state| &state.device)
-            {
+            // Compared by renderer: devices of two instances can be equal to wgpu.
+            let renderer = |state: &Option<egui_wgpu::RenderState>| {
+                state.as_ref().map(|state| Arc::as_ptr(&state.renderer))
+            };
+            if renderer(&integration.frame.wgpu_render_state) != renderer(&render_state) {
                 integration.frame.wgpu_render_state = render_state;
             }
 
