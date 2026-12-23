@@ -643,7 +643,7 @@ impl WgpuWinitRunning<'_> {
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let (viewport_ui_cb, raw_input, is_visible, show_ui) = {
+        let (viewport_ui_cb, raw_input, is_visible, show_ui, next_try) = {
             profiling::scope!("Prepare");
             let mut shared_lock = shared.borrow_mut();
 
@@ -741,7 +741,12 @@ impl WgpuWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (viewport_ui_cb, raw_input, is_visible, show_ui)
+            let next_try = (!has_device).then(|| {
+                let now = Instant::now();
+                now + recovery.wait(now)
+            });
+
+            (viewport_ui_cb, raw_input, is_visible, show_ui, next_try)
         };
 
         if !show_ui {
@@ -792,6 +797,9 @@ impl WgpuWinitRunning<'_> {
 
             return Ok(if integration.should_close() {
                 EventResult::CloseRequested
+            } else if let Some(next_try) = next_try {
+                // Not `Context::request_repaint_after`: without a pass it may be ignored.
+                EventResult::RepaintAt(window_id, next_try)
             } else {
                 EventResult::Wait
             });
@@ -1255,7 +1263,7 @@ fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: Viewpor
 }
 
 /// Make sure that there is a device and that `window` has a surface, replacing a lost device
-/// when it is time to. While there is none, a repaint is scheduled for the next try.
+/// when it is time to. While there is none, the caller must come back after `recovery.wait`.
 ///
 /// # Errors
 /// There is no device to start with, or it was lost too many times in a row.
@@ -1294,10 +1302,6 @@ fn ensure_device_and_surface(
             }
             Err(err) => return Err(err),
         }
-    }
-
-    if painter.render_state().is_none() {
-        egui_ctx.request_repaint_after_for(recovery.wait(Instant::now()), viewport_id);
     }
     Ok(())
 }
