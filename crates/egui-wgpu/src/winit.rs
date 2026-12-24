@@ -3,8 +3,14 @@
 #![expect(clippy::unwrap_used)] // TODO(emilk): avoid unwraps
 #![expect(unsafe_code)]
 
-use crate::{RenderState, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, renderer};
-use crate::{RendererOptions, capture::CaptureState};
+use crate::{
+    RenderState, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, WgpuSetup, renderer,
+};
+use crate::{
+    RendererOptions,
+    capture::CaptureState,
+    device_loss::{DeviceWatch, TextureCopies},
+};
 use core::num::NonZeroU32;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
@@ -95,6 +101,9 @@ pub async fn catch_errors<T>(
     }
 }
 
+/// How long to wait before a frame that failed without a lost device is tried again.
+const RETRY_DELAY: core::time::Duration = core::time::Duration::from_millis(100);
+
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
 ///
 /// Alternatively you can use [`crate::Renderer`] directly.
@@ -109,6 +118,16 @@ pub struct Painter {
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
+
+    /// Whether the device in `render_state` is lost.
+    device: DeviceWatch,
+
+    /// A device was lost: the next one gets a new instance, as an instance made before a driver
+    /// restart may only know the adapter that is gone.
+    renew_instance: bool,
+
+    /// What to give to the next device.
+    texture_copies: TextureCopies,
 
     // Per viewport/window:
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
@@ -146,6 +165,9 @@ impl Painter {
 
             instance,
             render_state: None,
+            device: Default::default(),
+            renew_instance: false,
+            texture_copies: Default::default(),
 
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
@@ -158,6 +180,37 @@ impl Painter {
     /// Will return [`None`] if the render state has not been initialized yet.
     pub fn render_state(&self) -> Option<RenderState> {
         self.render_state.clone()
+    }
+
+    /// Is the device lost?
+    ///
+    /// Nothing can be painted until [`Self::drop_lost_device`] is called, and after it
+    /// [`Self::set_window`] for each window.
+    pub fn is_device_lost(&self) -> bool {
+        self.render_state.is_some() && self.device.is_lost()
+    }
+
+    /// Treat the device as lost, e.g. because painting with it panicked.
+    pub fn mark_device_lost(&self) {
+        self.device.mark_lost();
+    }
+
+    /// Let go of a lost device and everything made with it. The next [`Self::set_window`] makes
+    /// a new device and gives it egui's textures.
+    ///
+    /// Textures the app registered itself ([`crate::Renderer::register_native_texture`]) and its
+    /// callback resources are gone: the app must make them anew for the new
+    /// [`Self::render_state`], and should drop its clones of the old one.
+    ///
+    /// Returns the viewports that had a surface.
+    pub fn drop_lost_device(&mut self) -> Vec<ViewportId> {
+        let viewports = self.surfaces.drain().map(|(id, _)| id).collect();
+        self.depth_texture_view.clear();
+        self.msaa_texture_view.clear();
+        self.screen_capture_state = None;
+        self.render_state = None;
+        self.renew_instance = true;
+        viewports
     }
 
     /// The surface configuration (present mode, frame latency) the surfaces are configured with.
@@ -183,8 +236,9 @@ impl Painter {
         }
     }
 
+    /// A surface the adapter can't draw to (any more) is marked to be recreated.
     fn configure_surface(
-        surface_state: &SurfaceState,
+        surface_state: &mut SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
     ) {
@@ -207,16 +261,23 @@ impl Painter {
         let width = surface_state.width;
         let height = surface_state.height;
 
+        let Some(default_config) =
+            surface_state
+                .surface
+                .get_default_config(&render_state.adapter, width, height)
+        else {
+            log::error!("The surface isn't supported by the graphics adapter");
+            surface_state.needs_recreate = true;
+            return;
+        };
+
         let mut surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: render_state.target_format,
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
-            ..surface_state
-                .surface
-                .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
+            ..default_config
         };
 
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
@@ -287,6 +348,7 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
+                self.renew_instance().await;
                 let surface = self.instance.create_surface(window)?;
                 self.add_surface(surface, viewport_id, size).await?;
             }
@@ -313,6 +375,7 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
+                self.renew_instance().await;
                 let surface = unsafe {
                     self.instance
                         .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&window)?)?
@@ -326,6 +389,12 @@ impl Painter {
         Ok(())
     }
 
+    async fn renew_instance(&mut self) {
+        if self.renew_instance && self.render_state.is_none() {
+            self.instance = self.config.wgpu_setup.new_instance().await;
+        }
+    }
+
     async fn add_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
@@ -333,12 +402,29 @@ impl Painter {
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
         // The device is kept for `catch_errors` below.
-        let render_state = match self.render_state.take() {
-            Some(render_state) => render_state,
-            None => {
-                RenderState::create(&self.config, &self.instance, Some(&surface), self.options)
-                    .await?
+        let render_state = if let Some(render_state) = self.render_state.take() {
+            render_state
+        } else {
+            // An existing setup's device is the app's: it can't be replaced, and its device-lost
+            // callback is left alone.
+            let ours = matches!(self.config.wgpu_setup, WgpuSetup::CreateNew(_));
+            if self.renew_instance && !ours {
+                return Err(crate::WgpuError::DeviceLost);
             }
+            let render_state =
+                RenderState::create(&self.config, &self.instance, Some(&surface), self.options)
+                    .await?;
+            self.device = if ours {
+                DeviceWatch::new(&render_state.device)
+            } else {
+                DeviceWatch::default()
+            };
+            catch_errors(&render_state.device, || {
+                self.texture_copies.restore(&render_state);
+            })
+            .await
+            .map_err(crate::WgpuError::CreateRenderer)?;
+            render_state
         };
         let device = render_state.device.clone();
         self.render_state = Some(render_state);
@@ -357,6 +443,19 @@ impl Painter {
             self.msaa_texture_view.remove(&viewport_id);
             return Err(crate::WgpuError::ConfigureSurface(error));
         }
+        if self
+            .surfaces
+            .get(&viewport_id)
+            .is_some_and(|surface| surface.needs_recreate)
+        {
+            self.surfaces.remove(&viewport_id);
+            return Err(crate::WgpuError::NoSurfaceFormatsAvailable);
+        }
+        // `catch_errors` doesn't see this one.
+        if self.device.is_lost() {
+            return Err(crate::WgpuError::DeviceLost);
+        }
+        self.renew_instance = false;
         Ok(())
     }
 
@@ -564,18 +663,19 @@ impl Painter {
         {
             // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by wgpu's
             // Metal backend.
-            unsafe {
-                if let (Some(render_state), Some(hal_surface)) = (
-                    self.render_state.as_ref(),
-                    state.surface.as_hal::<wgpu::hal::api::Metal>(),
-                ) {
+            let is_metal = unsafe {
+                if let Some(hal_surface) = state.surface.as_hal::<wgpu::hal::api::Metal>() {
                     hal_surface
                         .render_layer()
                         .lock()
                         .setPresentsWithTransaction(resizing);
-
-                    Self::configure_surface(state, render_state, &self.config.surface);
+                    true
+                } else {
+                    false
                 }
+            };
+            if is_metal && let Some(render_state) = self.render_state.as_ref() {
+                Self::configure_surface(state, render_state, &self.config.surface);
             }
         }
     }
@@ -657,6 +757,16 @@ impl Painter {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
             return vsync_sec;
         }
+        if self
+            .surfaces
+            .get(&viewport_id)
+            .is_some_and(|s| s.needs_recreate)
+        {
+            // Not even the new one can be drawn to.
+            self.context
+                .request_repaint_after_for(RETRY_DELAY, viewport_id);
+            return vsync_sec;
+        }
 
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
@@ -686,6 +796,15 @@ impl Painter {
         };
 
         let user_cmd_bufs = {
+            // All of them first: should the upload below fail, or panic, a new device still
+            // gets every image.
+            #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
+            for (id, image_deltas) in &textures_delta.set {
+                for image_delta in image_deltas {
+                    self.texture_copies.set(*id, image_delta);
+                }
+            }
+
             let mut renderer = render_state.renderer.write();
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for (id, image_deltas) in textures_delta.set.drain() {
@@ -699,13 +818,27 @@ impl Painter {
                 }
             }
 
-            renderer.update_buffers(
+            let uploaded = renderer.update_buffers(
                 &render_state.device,
                 &render_state.queue,
                 &mut encoder,
                 clipped_primitives,
                 &screen_descriptor,
-            )
+            );
+            self.device.note_upload(uploaded.is_ok());
+            match uploaded {
+                Ok(user_cmd_bufs) => user_cmd_bufs,
+                Err(err) => {
+                    log::error!("Dropped a frame: {err}");
+                    if self.device.is_lost() {
+                        self.context.request_repaint_of(viewport_id);
+                    } else {
+                        self.context
+                            .request_repaint_after_for(RETRY_DELAY, viewport_id);
+                    }
+                    return vsync_sec;
+                }
+            }
         };
 
         if surface_state.needs_reconfigure {
@@ -746,7 +879,12 @@ impl Painter {
                         surface_state.needs_recreate = true;
                         self.context.request_repaint_of(viewport_id);
                     }
-                    SurfaceErrorAction::SkipFrame => {}
+                    SurfaceErrorAction::SkipFrame => {
+                        if self.device.is_lost() {
+                            // The next frame replaces the device.
+                            self.context.request_repaint_of(viewport_id);
+                        }
+                    }
                 }
                 if !capture {
                     return vsync_sec;
@@ -896,6 +1034,7 @@ impl Painter {
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for id in textures_delta.free.drain() {
                 renderer.free_texture(&id);
+                self.texture_copies.free(&id);
             }
         }
 

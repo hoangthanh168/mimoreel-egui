@@ -35,7 +35,10 @@ use crate::{
     },
 };
 
-use super::{epi_integration, event_loop_context, winit_integration, winit_integration::WinitApp};
+use super::{
+    device_recovery::DeviceRecovery, epi_integration, event_loop_context, winit_integration,
+    winit_integration::WinitApp,
+};
 
 // ----------------------------------------------------------------------------
 // Types:
@@ -87,6 +90,7 @@ pub struct SharedState {
     egui_ctx: egui::Context,
     viewports: Viewports,
     painter: egui_wgpu::winit::Painter,
+    recovery: DeviceRecovery,
     viewport_from_window: HashMap<WindowId, ViewportId>,
     focused_viewport: Option<ViewportId>,
     resized_viewport: Option<ViewportId>,
@@ -371,6 +375,7 @@ impl<'app> WgpuWinitApp<'app> {
             viewport_from_window,
             viewports,
             painter,
+            recovery: Default::default(),
             focused_viewport: Some(ViewportId::ROOT),
             resized_viewport: None,
             clipboard_shortcuts: self.native_options.clipboard_shortcuts,
@@ -638,12 +643,15 @@ impl WgpuWinitRunning<'_> {
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let (viewport_ui_cb, raw_input, is_visible, show_ui) = {
+        let (viewport_ui_cb, raw_input, is_visible, show_ui, next_try) = {
             profiling::scope!("Prepare");
             let mut shared_lock = shared.borrow_mut();
 
             let SharedState {
-                viewports, painter, ..
+                viewports,
+                painter,
+                recovery,
+                ..
             } = &mut *shared_lock;
 
             if viewport_id != ViewportId::ROOT {
@@ -692,15 +700,37 @@ impl WgpuWinitRunning<'_> {
 
             {
                 profiling::scope!("set_window");
-                pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))?;
+                ensure_device_and_surface(
+                    &integration.egui_ctx,
+                    painter,
+                    recovery,
+                    viewport_id,
+                    window,
+                )?;
+            }
+
+            // The app sees a new device in this very pass, and no device while there is none.
+            let render_state = painter.render_state();
+            let has_device = render_state.is_some();
+            // Compared by renderer: devices of two instances can be equal to wgpu.
+            let renderer = |state: &Option<egui_wgpu::RenderState>| {
+                state.as_ref().map(|state| Arc::as_ptr(&state.renderer))
+            };
+            if renderer(&integration.frame.wgpu_render_state) != renderer(&render_state) {
+                integration.frame.wgpu_render_state = render_state;
             }
 
             let Some(egui_winit) = egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
+            if let Some(max_texture_side) = painter.max_texture_side() {
+                egui_winit.set_max_texture_side(max_texture_side);
+            }
             let mut raw_input = egui_winit.take_egui_input(window);
 
+            // Without a device the window can't change, so the ui must not react to it either.
             let show_ui = mode == PassMode::Full
+                && has_device
                 && (is_visible || is_viewport_or_descendant_visible(viewports, viewport_id));
 
             integration.pre_update();
@@ -711,7 +741,12 @@ impl WgpuWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (viewport_ui_cb, raw_input, is_visible, show_ui)
+            let next_try = (!has_device).then(|| {
+                let now = Instant::now();
+                now + recovery.wait(now)
+            });
+
+            (viewport_ui_cb, raw_input, is_visible, show_ui, next_try)
         };
 
         if !show_ui {
@@ -762,6 +797,9 @@ impl WgpuWinitRunning<'_> {
 
             return Ok(if integration.should_close() {
                 EventResult::CloseRequested
+            } else if let Some(next_try) = next_try {
+                // Not `Context::request_repaint_after`: without a pass it may be ignored.
+                EventResult::RepaintAt(window_id, next_try)
             } else {
                 EventResult::Wait
             });
@@ -781,6 +819,7 @@ impl WgpuWinitRunning<'_> {
             egui_ctx,
             viewports,
             painter,
+            recovery,
             viewport_from_window,
             ..
         } = &mut *shared_mut;
@@ -848,7 +887,8 @@ impl WgpuWinitRunning<'_> {
                     true
                 }
             });
-            let vsync_secs = painter.paint_and_update_textures(
+            let vsync_secs = paint(
+                painter,
                 viewport_id,
                 pixels_per_point,
                 app.clear_color(&egui_ctx.global_style().visuals),
@@ -857,6 +897,9 @@ impl WgpuWinitRunning<'_> {
                 screenshot_commands,
                 window,
             );
+            if !painter.is_device_lost() {
+                recovery.painted(Instant::now());
+            }
 
             for action in viewport.actions_requested.drain(..) {
                 match action {
@@ -1219,6 +1262,95 @@ fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: Viewpor
     })
 }
 
+/// Make sure that there is a device and that `window` has a surface, replacing a lost device
+/// when it is time to. While there is none, the caller must come back after `recovery.wait`.
+///
+/// # Errors
+/// There is no device to start with, or it was lost too many times in a row.
+fn ensure_device_and_surface(
+    egui_ctx: &egui::Context,
+    painter: &mut egui_wgpu::winit::Painter,
+    recovery: &mut DeviceRecovery,
+    viewport_id: ViewportId,
+    window: &Arc<Window>,
+) -> Result<(), egui_wgpu::WgpuError> {
+    if painter.is_device_lost() {
+        for id in painter.drop_lost_device() {
+            egui_ctx.request_repaint_of(id); // Each window needs a new surface.
+        }
+        recovery
+            .lost(Instant::now())
+            .map_err(|_give_up| egui_wgpu::WgpuError::DeviceLost)?;
+    }
+
+    if recovery.wait(Instant::now()).is_zero() {
+        let had_device = painter.render_state().is_some();
+        let set = catch_panic("creating the graphics device", || {
+            pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))
+        })
+        .unwrap_or(Err(egui_wgpu::WgpuError::DeviceLost));
+        match set {
+            Ok(()) => {
+                if !had_device {
+                    log::info!("The graphics device was replaced");
+                }
+            }
+            Err(err) if recovery.in_progress() => {
+                log::error!("Couldn't replace the lost graphics device: {err}");
+                painter.drop_lost_device();
+                recovery.lost(Instant::now()).map_err(|_give_up| err)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// [`egui_wgpu::winit::Painter::paint_and_update_textures`], except that a panic costs the frame
+/// and the device, not the app.
+///
+/// wgpu answers some errors with a panic that no error handler sees, and the app can't catch it:
+/// painting runs outside all of its callbacks.
+#[expect(clippy::too_many_arguments)]
+fn paint(
+    painter: &mut egui_wgpu::winit::Painter,
+    viewport_id: ViewportId,
+    pixels_per_point: f32,
+    clear_color: [f32; 4],
+    clipped_primitives: &[egui::ClippedPrimitive],
+    textures_delta: &mut TexturesDelta,
+    capture_data: Vec<egui::ScreenshotCallback>,
+    window: &Arc<Window>,
+) -> f32 {
+    let painted = catch_panic("painting", || {
+        painter.paint_and_update_textures(
+            viewport_id,
+            pixels_per_point,
+            clear_color,
+            clipped_primitives,
+            textures_delta,
+            capture_data,
+            window,
+        )
+    });
+    painted.unwrap_or_else(|| {
+        // Whatever state the painter was left in, it goes with the device.
+        painter.mark_device_lost();
+        window.request_redraw();
+        0.0
+    })
+}
+
+/// Run `f`; `None` if it panicked. The panic hook has reported the panic by then.
+///
+/// With `panic = "abort"` this catches nothing and the app ends, as it did before.
+#[expect(clippy::disallowed_methods)] // see above
+fn catch_panic<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(core::panic::AssertUnwindSafe(f))
+        .inspect_err(|_| log::error!("Panic while {what}"))
+        .ok()
+}
+
 fn render_immediate_viewport(
     beginning: Instant,
     shared: &RefCell<SharedState>,
@@ -1327,7 +1459,8 @@ fn render_immediate_viewport(
     }
 
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-    painter.paint_and_update_textures(
+    paint(
+        painter,
         ids.this,
         pixels_per_point,
         [0.0, 0.0, 0.0, 0.0],
