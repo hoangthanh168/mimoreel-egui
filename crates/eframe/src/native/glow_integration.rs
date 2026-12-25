@@ -1047,7 +1047,7 @@ impl GlowWinitRunning<'_> {
                 let physical_size = &viewport_id
                     .and_then(|id| glutin.viewports.get(&id))
                     .and_then(|viewport| viewport.window.as_ref())
-                    .map_or(*physical_size, |window| window.inner_size());
+                    .map_or(*physical_size, |window| egui_winit::inner_size(window));
 
                 // Resize with 0 width and height is used by winit to signal a minimize event on Windows.
                 // See: https://github.com/rust-windowing/winit/issues/208

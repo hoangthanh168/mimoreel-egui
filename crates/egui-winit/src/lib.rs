@@ -72,6 +72,22 @@ use winit::{
     window::{CursorGrabMode, CustomCursor, Window, WindowButtons, WindowLevel},
 };
 
+/// [`Window::inner_size`], but 0x0 while the window is minimized on Windows.
+///
+/// Windows gives a minimized window a size of its own: 0x0 if the system draws its frame, but a
+/// box of about 160x28 points if it has no decorations, since its content covers all of it.
+/// Nothing can be laid out or painted at either, so keep the last size until this is not 0x0.
+///
+/// See <https://github.com/rust-windowing/winit/issues/208>.
+pub fn inner_size(window: &Window) -> PhysicalSize<u32> {
+    if cfg!(target_os = "windows") && window.is_minimized() == Some(true) {
+        PhysicalSize::new(0, 0)
+    } else {
+        window.inner_size()
+    }
+}
+
+/// The size to lay the ui out at: 0x0 while there is none, see [`inner_size`].
 pub fn screen_size_in_pixels(window: &Window) -> egui::Vec2 {
     let size = if cfg!(target_os = "ios") {
         // `outer_size` Includes the area behind the "dynamic island".
@@ -79,7 +95,7 @@ pub fn screen_size_in_pixels(window: &Window) -> egui::Vec2 {
         // That will be easier once https://github.com/rust-windowing/winit/pull/3890 lands
         window.outer_size()
     } else {
-        window.inner_size()
+        inner_size(window)
     };
     egui::vec2(size.width as f32, size.height as f32)
 }
@@ -2075,8 +2091,7 @@ impl State {
 
         self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
 
-        // On Windows, a minimized window will have 0 width and height.
-        // See: https://github.com/rust-windowing/winit/issues/208
+        // On Windows, a minimized window has 0 width and height here (see `inner_size`).
         // This solves an issue where egui window positions would be changed when minimizing on Windows.
         let screen_size_in_pixels = screen_size_in_pixels(window);
         let screen_size_in_points =
