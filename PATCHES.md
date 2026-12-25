@@ -239,3 +239,17 @@ device-lost callback, which nothing set. The next `Renderer::update_buffers` the
   resources of its own compares `renderer` (`Arc::ptr_eq`; a `wgpu::Device` can equal one of
   another instance) and makes them anew. A panic while painting costs the
   frame and the device, not the app.
+
+### Local: a minimized window without decorations keeps its size — 2026-12-25
+
+Windows gives a minimized window a size of its own. `egui-winit` and `eframe` knew only 0x0, which
+is what a window with the system's frame reports. Without decorations the content covers the whole
+window, so it reports the box a minimized window is, about 160x28 points. A pass run while the
+window was minimized (`ViewportCommand::RequestPaintWhileHidden`, a screenshot) was laid out in that
+box, and the surface was resized to it.
+
+- `egui-winit`: `inner_size` is `Window::inner_size`, but 0x0 while the window is minimized on
+  Windows. `screen_size_in_pixels` uses it, so `State::take_egui_input` sends no `screen_rect` and
+  egui keeps the last one.
+- `eframe` (native, wgpu and glow): the surface keeps its last size too.
+- `crates/egui-winit/tests/minimized_window.rs` minimizes a real window (on Windows only).
